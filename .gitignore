@@ -1,0 +1,28 @@
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# SQLite database & WAL mode sidecar files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+
+# Runtime logs
+*.log
+
+# Environment variables & local secrets
+.env
+.env.*
+
+# Editor & OS metadata
+.vscode/
+.idea/
+*.swp
+*~
