@@ -1,3 +1,4 @@
+import argparse
 import json
 import logging
 import sqlite3
@@ -9,8 +10,10 @@ from zoneinfo import ZoneInfo
 
 from nba_api.live.nba.endpoints import boxscore, playbyplay
 
+from get_ids import get_game_ids as fetch_slate_game_ids
+
 DB_PATH = Path(__file__).parent / "nba_tracker.db"
-TARGET_GAME_ID = "0022600070"  # DAL @ PHX (Nov 27, 2026)
+MST = ZoneInfo("America/Phoenix")
 POLL_INTERVAL = 15
 
 logging.basicConfig(
@@ -47,7 +50,10 @@ def get_top_scorers(team: dict, limit: int = 5) -> list[dict[str, int | str]]:
         pts = int(stats.get("points", 0))
         if pts <= 0 and p.get("played") != "1":
             continue
-        name = p.get("nameI") or f"{p.get('firstName', '')[:1]}. {p.get('familyName', '')}".strip()
+        name = (
+            p.get("nameI")
+            or f"{p.get('firstName', '')[:1]}. {p.get('familyName', '')}".strip()
+        )
         players.append({"name": name, "pts": pts})
     players.sort(key=lambda x: x["pts"], reverse=True)
     return players[:limit]
@@ -174,32 +180,37 @@ def get_pbp_metrics(
 
 def format_mst_time(utc_str: str) -> str:
     if not utc_str:
-        return "Fri, Nov 27 • 7:00 PM MST"
-    dt_utc = datetime.fromisoformat(utc_str.replace("Z", "+00:00"))
-    dt_mst = dt_utc.astimezone(ZoneInfo("America/Phoenix"))
-    return dt_mst.strftime("%a, %b %d • %-I:%M %p MST")
+        return ""
+    try:
+        dt_utc = datetime.fromisoformat(utc_str.replace("Z", "+00:00"))
+        dt_mst = dt_utc.astimezone(MST)
+        return dt_mst.strftime("%a, %b %d • %-I:%M %p MST")
+    except ValueError:
+        return utc_str
 
 
-def poll_once(conn: sqlite3.Connection) -> str:
-    game = boxscore.BoxScore(game_id=TARGET_GAME_ID).game.get_dict()
+def poll_game(conn: sqlite3.Connection, game_id: str) -> tuple[str, bool]:
+    """Poll a single NBA game ID, upsert into SQLite, and return (summary, is_final)."""
+    game = boxscore.BoxScore(game_id=game_id).game.get_dict()
 
-    status_raw = game.get("gameStatusText", "Final").strip()
-    status = "FINAL" if "Final" in status_raw else status_raw.upper()
+    status_raw = (game.get("gameStatusText") or "").strip()
+    status = "FINAL" if "final" in status_raw.lower() else (status_raw.upper() or "SCHEDULED")
+    is_final = status == "FINAL"
 
-    start_time_utc = game.get("gameTimeUTC", "2026-11-28T02:00:00Z")
+    start_time_utc = (game.get("gameTimeUTC") or "").strip()
     start_time_mst = format_mst_time(start_time_utc)
 
-    arena_info = game.get("arena", {})
-    arena = arena_info.get("arenaName", "Mortgage Matchup Center")
+    arena_info = game.get("arena", {}) or {}
+    arena = arena_info.get("arenaName", "")
 
-    away = game.get("awayTeam", {})
-    home = game.get("homeTeam", {})
+    away = game.get("awayTeam", {}) or {}
+    home = game.get("homeTeam", {}) or {}
 
-    away_team = f"{away.get('teamCity', 'Dallas')} {away.get('teamName', 'Mavericks')}".strip()
-    home_team = f"{home.get('teamCity', 'Phoenix')} {home.get('teamName', 'Suns')}".strip()
+    away_team = f"{away.get('teamCity', '')} {away.get('teamName', '')}".strip() or "Away"
+    home_team = f"{home.get('teamCity', '')} {home.get('teamName', '')}".strip() or "Home"
 
-    away_score = int(away.get("score", 0))
-    home_score = int(home.get("score", 0))
+    away_score = int(away.get("score", 0) or 0)
+    home_score = int(home.get("score", 0) or 0)
 
     aq1, aq2, aq3, aq4 = get_quarters(away)
     hq1, hq2, hq3, hq4 = get_quarters(home)
@@ -207,15 +218,15 @@ def poll_once(conn: sqlite3.Connection) -> str:
     away_top_scorers = json.dumps(get_top_scorers(away))
     home_top_scorers = json.dumps(get_top_scorers(home))
 
-    away_stats = away.get("statistics", {})
-    home_stats = home.get("statistics", {})
+    away_stats = away.get("statistics", {}) or {}
+    home_stats = home.get("statistics", {}) or {}
 
-    away_oreb_tot = int(away_stats.get("reboundsOffensive", 0))
-    home_oreb_tot = int(home_stats.get("reboundsOffensive", 0))
-    away_tov_tot = int(away_stats.get("turnovers", 0))
-    home_tov_tot = int(home_stats.get("turnovers", 0))
-    away_fta_tot = int(away_stats.get("freeThrowsAttempted", 0))
-    home_fta_tot = int(home_stats.get("freeThrowsAttempted", 0))
+    away_oreb_tot = int(away_stats.get("reboundsOffensive", 0) or 0)
+    home_oreb_tot = int(home_stats.get("reboundsOffensive", 0) or 0)
+    away_tov_tot = int(away_stats.get("turnovers", 0) or 0)
+    home_tov_tot = int(home_stats.get("turnovers", 0) or 0)
+    away_fta_tot = int(away_stats.get("freeThrowsAttempted", 0) or 0)
+    home_fta_tot = int(home_stats.get("freeThrowsAttempted", 0) or 0)
 
     away_efg = calc_efg(away_stats)
     home_efg = calc_efg(home_stats)
@@ -230,9 +241,9 @@ def poll_once(conn: sqlite3.Connection) -> str:
         away_1h_efg,
         home_1h_efg,
     ) = get_pbp_metrics(
-        TARGET_GAME_ID,
-        int(away.get("teamId", 0)),
-        int(home.get("teamId", 0)),
+        game_id,
+        int(away.get("teamId", 0) or 0),
+        int(home.get("teamId", 0) or 0),
         away_oreb_tot,
         home_oreb_tot,
         away_tov_tot,
@@ -265,8 +276,6 @@ def poll_once(conn: sqlite3.Connection) -> str:
     q4_tot = aq4 + hq4
 
     now_iso = datetime.now(timezone.utc).isoformat()
-
-    conn.execute("DELETE FROM games WHERE game_id != ?", (TARGET_GAME_ID,))
 
     conn.execute(
         """
@@ -317,7 +326,6 @@ def poll_once(conn: sqlite3.Connection) -> str:
             ?, ?, ?, ?
         )
         ON CONFLICT(game_id) DO UPDATE SET
-            league_tag=excluded.league_tag,
             status=excluded.status,
             start_time_mst=excluded.start_time_mst,
             start_time_utc=excluded.start_time_utc,
@@ -393,7 +401,7 @@ def poll_once(conn: sqlite3.Connection) -> str:
             q4_diff=excluded.q4_diff
         """,
         (
-            TARGET_GAME_ID, "NBA CUP • GROUP STAGE", status, start_time_mst, start_time_utc,
+            game_id, "NBA REGULAR SEASON", status, start_time_mst, start_time_utc,
             away_team, away_score, home_team, home_score, arena, now_iso,
             aq1, aq2, aq3, aq4,
             hq1, hq2, hq3, hq4,
@@ -417,25 +425,72 @@ def poll_once(conn: sqlite3.Connection) -> str:
         ),
     )
     conn.commit()
-    return (
-        f"{away_team} {away_score} @ {home_team} {home_score} ({status}) "
+
+    summary = (
+        f"[{game_id}] {away_team} {away_score} @ {home_team} {home_score} ({status}) "
         f"| 1H eFG {away_1h_efg}%-{home_1h_efg}% | Tot eFG {away_efg}%-{home_efg}%"
     )
+    return summary, is_final
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Poll one or more NBA games and write stats to nba_tracker.db."
+    )
+    parser.add_argument(
+        "game_ids",
+        nargs="*",
+        help="Optional NBA game IDs to poll. Defaults to today's slate in MST.",
+    )
+    parser.add_argument(
+        "--date",
+        default=datetime.now(MST).strftime("%m-%d"),
+        help="Slate date in MM-DD format (MST) when game_ids are omitted.",
+    )
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=POLL_INTERVAL,
+        help=f"Seconds between poll cycles (default: {POLL_INTERVAL}).",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single poll cycle across all target games and exit.",
+    )
+    return parser.parse_args()
 
 
 def main() -> None:
-    logging.info("Starting single-game poller for %s", TARGET_GAME_ID)
+    args = parse_args()
+    game_ids = args.game_ids or fetch_slate_game_ids(args.date)
+    if not game_ids:
+        logging.warning("No game IDs found to poll.")
+        return
+
+    logging.info("Starting poller for %d game(s): %s", len(game_ids), ", ".join(game_ids))
     with get_conn() as conn:
         while True:
-            try:
-                summary = poll_once(conn)
-                logging.info("Polled: %s", summary)
-                if "FINAL" in summary:
-                    logging.info("Game is Final. Stopping poller.")
-                    break
-            except Exception as exc:
-                logging.exception("Poll error for %s: %s", TARGET_GAME_ID, exc)
-            time.sleep(POLL_INTERVAL)
+            all_final = True
+            for gid in game_ids:
+                try:
+                    summary, is_final = poll_game(conn, gid)
+                    logging.info("Polled: %s", summary)
+                    if not is_final:
+                        all_final = False
+                except Exception as exc:
+                    all_final = False
+                    logging.exception("Poll error for %s: %s", gid, exc)
+
+            if args.once:
+                logging.info("Completed single poll pass (--once).")
+                break
+
+            if all_final:
+                logging.info("All %d game(s) are Final. Stopping poller.", len(game_ids))
+                break
+
+            time.sleep(max(1, args.interval))
 
 
 if __name__ == "__main__":

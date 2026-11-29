@@ -8,8 +8,6 @@ from pydantic import BaseModel
 
 from db import get_db, init_db
 
-TARGET_GAME_ID = "0022600070"
-
 NBA_TRICODES = {
     "Atlanta Hawks": "ATL",
     "Boston Celtics": "BOS",
@@ -176,6 +174,24 @@ def render_scorer_list(scorers: list[dict]) -> str:
             f'<div class="scorer-row"><span>{s.get("name", "")}</span><span class="scorer-pts">{s.get("pts", 0)}</span></div>'
         )
     return "".join(items)
+
+
+def query_games(db: sqlite3.Connection, date_filter: str | None = None) -> list[sqlite3.Row]:
+    if date_filter:
+        # Matches start_time_mst like "Sat, Nov 28 • ..." or start_time_utc / game_id
+        normalized = date_filter.strip()
+        return db.execute(
+            """
+            SELECT * FROM games
+            WHERE start_time_mst LIKE ? OR start_time_utc LIKE ?
+            ORDER BY start_time_utc ASC, game_id ASC
+            """,
+            (f"%{normalized}%", f"%{normalized}%"),
+        ).fetchall()
+
+    return db.execute(
+        "SELECT * FROM games ORDER BY start_time_utc DESC, game_id ASC"
+    ).fetchall()
 
 
 def render_cards_html(games: list[sqlite3.Row]) -> str:
@@ -345,31 +361,31 @@ def render_cards_html(games: list[sqlite3.Row]) -> str:
 
 
 @app.get("/api/games", response_model=list[GameOut])
-def list_games(db: sqlite3.Connection = Depends(get_db)) -> list[dict]:
-    rows = db.execute(
-        "SELECT * FROM games WHERE game_id = ? ORDER BY start_time_mst ASC, game_id ASC",
-        (TARGET_GAME_ID,),
-    ).fetchall()
+def list_games(
+    date: str | None = None,
+    db: sqlite3.Connection = Depends(get_db),
+) -> list[dict]:
+    rows = query_games(db, date)
     return [dict(row) for row in rows]
 
 
 @app.get("/cards", response_class=HTMLResponse)
-def cards_partial(db: sqlite3.Connection = Depends(get_db)) -> str:
-    games = db.execute(
-        "SELECT * FROM games WHERE game_id = ? ORDER BY start_time_mst ASC, game_id ASC",
-        (TARGET_GAME_ID,),
-    ).fetchall()
+def cards_partial(
+    date: str | None = None,
+    db: sqlite3.Connection = Depends(get_db),
+) -> str:
+    games = query_games(db, date)
     return render_cards_html(games)
 
 
 @app.get("/", response_class=HTMLResponse)
-def dashboard(db: sqlite3.Connection = Depends(get_db)) -> str:
-    games = db.execute(
-        "SELECT * FROM games WHERE game_id = ? ORDER BY start_time_mst ASC, game_id ASC",
-        (TARGET_GAME_ID,),
-    ).fetchall()
-
+def dashboard(
+    date: str | None = None,
+    db: sqlite3.Connection = Depends(get_db),
+) -> str:
+    games = query_games(db, date)
     game_count_label = f"{len(games)} Game" if len(games) == 1 else f"{len(games)} Games"
+    hx_url = f"/cards?date={date}" if date else "/cards"
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -471,7 +487,7 @@ def dashboard(db: sqlite3.Connection = Depends(get_db)) -> str:
     <h1>NBA Tracker — Live & Final Slate</h1>
     <span>WAL Mode Active • Auto-Refresh 15s • {game_count_label}</span>
   </div>
-  <div class="grid" hx-get="/cards" hx-trigger="every 15s" hx-swap="innerHTML">
+  <div class="grid" hx-get="{hx_url}" hx-trigger="every 15s" hx-swap="innerHTML">
     {render_cards_html(games)}
   </div>
 </body>
