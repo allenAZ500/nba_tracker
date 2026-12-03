@@ -286,9 +286,11 @@ def render_cards_html(games: list[sqlite3.Row]) -> str:
                 """
             )
 
+        summary_label = "FINAL" if (row["status"] or "").upper() == "FINAL" else "TOTAL"
+
         final_row_html = f"""
         <tr class="final-row">
-          <td>FINAL</td>
+          <td>{summary_label}</td>
           <td>{away_tot}</td>
           <td>{home_tot}</td>
           <td>{game_tot}</td>

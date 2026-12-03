@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
 set -e
 
-# Ensure we are in the project directory regardless of where the script is called from
-# # Replace this line in start.sh:
-cd "$(dirname "${BASH_SOURCE[0]}")"
-
-# With this:
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 cd "$SCRIPT_DIR"
 
-echo "Seeding today's games..."
-# uv run python seed_games.py
+if [ -f "nba_tracker.db" ]; then
+    STALE_IDS=$(sqlite3 nba_tracker.db "SELECT game_id FROM games WHERE status != 'FINAL';" | tr '\n' ' ')
+    if [ -n "${STALE_IDS// }" ]; then
+        echo "Catching up unfinished games from DB: $STALE_IDS"
+        uv run python poller.py $STALE_IDS --once
+    fi
+fi
 
 echo "Starting background poller..."
 uv run python poller.py > poller.log 2>&1 &
 POLLER_PID=$!
 
-# Clean up the background poller when the script exits (e.g., Ctrl+C)
 cleanup() {
     echo ""
     echo "Stopping poller (PID: $POLLER_PID)..."
@@ -26,5 +25,5 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "Starting FastAPI server (tailing poller.log in background)..."
+echo "Starting FastAPI server..."
 uv run uvicorn app:app --host 0.0.0.0 --port 8001 --reload
